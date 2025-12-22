@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="light">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -15,7 +15,7 @@
       href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@400;500;700&family=DM+Sans:wght@300;400;500&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="styles.css?v=2" />
   </head>
   <body>
     <header class="site-header">
@@ -41,8 +41,10 @@
             <label class="setting-label" for="diffSelect">Difficulty</label>
             <select id="diffSelect" class="styled-select">
               <option value="1">Easy</option>
-              <option value="2">Medium</option>
-              <option value="3" selected>Hard</option>
+              <option value="3">Medium</option>
+              <option value="4" selected>Hard</option>
+              <option value="5">Expert</option>
+              <option value="6">Master</option>
             </select>
           </div>
           <div class="settings-group">
@@ -116,6 +118,17 @@
       <span>Minimax AI with alpha-beta pruning</span>
     </footer>
 
-    <script src="index.js"></script>
+    <!-- Victory Modal -->
+    <div id="victoryModal" class="victory-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="victoryTitle">
+      <div class="victory-box">
+        <div class="victory-crown" id="victoryIcon">♟</div>
+        <h2 class="victory-title" id="victoryTitle">Checkmate!</h2>
+        <p class="victory-sub" id="victorySub">You Win!</p>
+        <div class="victory-stats" id="victoryStats"></div>
+        <button class="btn btn-victory" id="victoryNewGame">Play Again</button>
+      </div>
+    </div>
+
+    <script src="index.js?v=2"></script>
   </body>
 </html>

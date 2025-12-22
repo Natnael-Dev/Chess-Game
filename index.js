@@ -1,5 +1,6 @@
 // Chess vs AI - Naty Games
-// Minimax with alpha-beta pruning, move history, undo, sound, flip board
+// Phase 2 Upgrade: Web Worker AI, Move Ordering, Expanded Difficulty
+// Engine logic lives in ai-worker.js — main thread is UI-only
 
 'use strict';
 
@@ -85,6 +86,9 @@ const PIECE_TABLES = {
 
 let state = {};
 
+// Pending FLIP animation data: { tr, tc, dx, dy }
+let pendingAnimation = null;
+
 function freshState() {
   return {
     board: initialBoard(),
@@ -102,7 +106,8 @@ function freshState() {
     gameOver: false,
     playerColor: 'w',
     aiThinking: false,
-    pendingPromo: null  // {fr,fc,tr,tc} waiting for user choice
+    pendingPromo: null,   // {fr,fc,tr,tc} waiting for user choice
+    dragSource: null      // [r, c] of piece being dragged
   };
 }
 
@@ -120,7 +125,7 @@ function initialBoard() {
 }
 
 // ============================================================
-// PIECE HELPERS
+// PIECE HELPERS  (kept on main thread for legal-move hints)
 // ============================================================
 
 const isWhite  = p => p && p === p.toUpperCase();
@@ -129,7 +134,7 @@ const colorOf  = p => p ? (isWhite(p) ? 'w' : 'b') : null;
 const inBounds = (r,c) => r >= 0 && r < 8 && c >= 0 && c < 8;
 
 // ============================================================
-// MOVE GENERATION
+// MOVE GENERATION  (kept on main thread for click/drag validation)
 // ============================================================
 
 function rawMoves(board, r, c, enPassant) {
@@ -235,13 +240,11 @@ function applyMove(board, fr, fc, tr, tc, enPassant, castling, promoChoice) {
   if (fr===0 && fc===0) newCast.bQ = false;
   if (fr===0 && fc===7) newCast.bK = false;
 
-  // Castling rook moves
   if (p === 'K' && fc===4 && tc===6) { nb[7][5]=nb[7][7]; nb[7][7]=null; }
   if (p === 'K' && fc===4 && tc===2) { nb[7][3]=nb[7][0]; nb[7][0]=null; }
   if (p === 'k' && fc===4 && tc===6) { nb[0][5]=nb[0][7]; nb[0][7]=null; }
   if (p === 'k' && fc===4 && tc===2) { nb[0][3]=nb[0][0]; nb[0][0]=null; }
 
-  // En passant capture
   if (enPassant && (p==='P'||p==='p') && tr===enPassant[0] && tc===enPassant[1]) {
     nb[fr][tc] = null;
   }
@@ -249,7 +252,6 @@ function applyMove(board, fr, fc, tr, tc, enPassant, castling, promoChoice) {
   nb[tr][tc] = p;
   nb[fr][fc] = null;
 
-  // Promotion
   if (p === 'P' && tr === 0) nb[tr][tc] = promoChoice || 'Q';
   if (p === 'p' && tr === 7) nb[tr][tc] = promoChoice || 'q';
 
@@ -293,7 +295,7 @@ function allLegalMoves(board, col, enPassant, castling) {
 }
 
 // ============================================================
-// EVALUATION
+// EVALUATION  (kept on main thread for eval bar)
 // ============================================================
 
 function evaluate(board) {
@@ -311,18 +313,350 @@ function evaluate(board) {
 }
 
 // ============================================================
-// MINIMAX
+// WEB WORKER — AI  (Phase 2)
 // ============================================================
+
+const workerCode = `// ============================================================
+// AI Worker — Chess vs AI | Naty Games
+// Runs Minimax + Alpha-Beta with Move Ordering off the main thread
+// ============================================================
+
+'use strict';
+
+// ────────────────────────────────────────
+// PIECE HELPERS
+// ────────────────────────────────────────
+
+const isWhite  = p => p && p === p.toUpperCase();
+const isBlack  = p => p && p === p.toLowerCase();
+const colorOf  = p => p ? (isWhite(p) ? 'w' : 'b') : null;
+const inBounds = (r,c) => r >= 0 && r < 8 && c >= 0 && c < 8;
+
+// ────────────────────────────────────────
+// PIECE VALUES + TABLES
+// ────────────────────────────────────────
+
+const PIECE_VALUE = { p:100, n:320, b:330, r:500, q:900, k:20000 };
+
+const PIECE_TABLES = {
+  p: [
+    [ 0,  0,  0,  0,  0,  0,  0,  0],
+    [50, 50, 50, 50, 50, 50, 50, 50],
+    [10, 10, 20, 30, 30, 20, 10, 10],
+    [ 5,  5, 10, 25, 25, 10,  5,  5],
+    [ 0,  0,  0, 20, 20,  0,  0,  0],
+    [ 5, -5,-10,  0,  0,-10, -5,  5],
+    [ 5, 10, 10,-20,-20, 10, 10,  5],
+    [ 0,  0,  0,  0,  0,  0,  0,  0]
+  ],
+  n: [
+    [-50,-40,-30,-30,-30,-30,-40,-50],
+    [-40,-20,  0,  0,  0,  0,-20,-40],
+    [-30,  0, 10, 15, 15, 10,  0,-30],
+    [-30,  5, 15, 20, 20, 15,  5,-30],
+    [-30,  0, 15, 20, 20, 15,  0,-30],
+    [-30,  5, 10, 15, 15, 10,  5,-30],
+    [-40,-20,  0,  5,  5,  0,-20,-40],
+    [-50,-40,-30,-30,-30,-30,-40,-50]
+  ],
+  b: [
+    [-20,-10,-10,-10,-10,-10,-10,-20],
+    [-10,  0,  0,  0,  0,  0,  0,-10],
+    [-10,  0,  5, 10, 10,  5,  0,-10],
+    [-10,  5,  5, 10, 10,  5,  5,-10],
+    [-10,  0, 10, 10, 10, 10,  0,-10],
+    [-10, 10, 10, 10, 10, 10, 10,-10],
+    [-10,  5,  0,  0,  0,  0,  5,-10],
+    [-20,-10,-10,-10,-10,-10,-10,-20]
+  ],
+  r: [
+    [ 0,  0,  0,  0,  0,  0,  0,  0],
+    [ 5, 10, 10, 10, 10, 10, 10,  5],
+    [-5,  0,  0,  0,  0,  0,  0, -5],
+    [-5,  0,  0,  0,  0,  0,  0, -5],
+    [-5,  0,  0,  0,  0,  0,  0, -5],
+    [-5,  0,  0,  0,  0,  0,  0, -5],
+    [-5,  0,  0,  0,  0,  0,  0, -5],
+    [ 0,  0,  0,  5,  5,  0,  0,  0]
+  ],
+  q: [
+    [-20,-10,-10, -5, -5,-10,-10,-20],
+    [-10,  0,  0,  0,  0,  0,  0,-10],
+    [-10,  0,  5,  5,  5,  5,  0,-10],
+    [ -5,  0,  5,  5,  5,  5,  0, -5],
+    [  0,  0,  5,  5,  5,  5,  0, -5],
+    [-10,  5,  5,  5,  5,  5,  0,-10],
+    [-10,  0,  5,  0,  0,  0,  0,-10],
+    [-20,-10,-10, -5, -5,-10,-10,-20]
+  ],
+  k: [
+    [-30,-40,-40,-50,-50,-40,-40,-30],
+    [-30,-40,-40,-50,-50,-40,-40,-30],
+    [-30,-40,-40,-50,-50,-40,-40,-30],
+    [-30,-40,-40,-50,-50,-40,-40,-30],
+    [-20,-30,-30,-40,-40,-30,-30,-20],
+    [-10,-20,-20,-20,-20,-20,-20,-10],
+    [ 20, 20,  0,  0,  0,  0, 20, 20],
+    [ 20, 30, 10,  0,  0, 10, 30, 20]
+  ]
+};
+
+// ────────────────────────────────────────
+// MOVE GENERATION  (identical to main thread)
+// ────────────────────────────────────────
+
+function rawMoves(board, r, c, enPassant) {
+  const p = board[r][c];
+  if (!p) return [];
+  const moves = [];
+  const add = (nr, nc) => { if (inBounds(nr, nc)) moves.push([nr, nc]); };
+  const type = p.toLowerCase();
+  const mine = colorOf(p);
+
+  if (type === 'p') {
+    const dir  = isWhite(p) ? -1 : 1;
+    const start = isWhite(p) ? 6 : 1;
+    if (inBounds(r+dir, c) && !board[r+dir][c]) {
+      add(r+dir, c);
+      if (r === start && !board[r+dir][c] && !board[r+2*dir][c]) add(r+2*dir, c);
+    }
+    for (const dc of [-1, 1]) {
+      if (inBounds(r+dir, c+dc)) {
+        const t = board[r+dir][c+dc];
+        if (t && colorOf(t) !== mine) add(r+dir, c+dc);
+        if (enPassant && enPassant[0] === r+dir && enPassant[1] === c+dc) add(r+dir, c+dc);
+      }
+    }
+  }
+
+  if (type === 'n') {
+    for (const [dr,dc] of [[-2,-1],[-2,1],[-1,-2],[-1,2],[1,-2],[1,2],[2,-1],[2,1]]) {
+      const nr = r+dr, nc = c+dc;
+      if (inBounds(nr,nc) && colorOf(board[nr][nc]) !== mine) add(nr, nc);
+    }
+  }
+
+  if (type === 'b' || type === 'q') {
+    for (const [dr,dc] of [[-1,-1],[-1,1],[1,-1],[1,1]]) {
+      let nr=r+dr, nc=c+dc;
+      while (inBounds(nr,nc)) {
+        if (colorOf(board[nr][nc]) === mine) break;
+        add(nr, nc);
+        if (board[nr][nc]) break;
+        nr+=dr; nc+=dc;
+      }
+    }
+  }
+
+  if (type === 'r' || type === 'q') {
+    for (const [dr,dc] of [[-1,0],[1,0],[0,-1],[0,1]]) {
+      let nr=r+dr, nc=c+dc;
+      while (inBounds(nr,nc)) {
+        if (colorOf(board[nr][nc]) === mine) break;
+        add(nr, nc);
+        if (board[nr][nc]) break;
+        nr+=dr; nc+=dc;
+      }
+    }
+  }
+
+  if (type === 'k') {
+    for (const [dr,dc] of [[-1,-1],[-1,0],[-1,1],[0,-1],[0,1],[1,-1],[1,0],[1,1]]) {
+      const nr=r+dr, nc=c+dc;
+      if (inBounds(nr,nc) && colorOf(board[nr][nc]) !== mine) add(nr, nc);
+    }
+  }
+
+  return moves;
+}
+
+function isAttacked(board, r, c, byColor) {
+  for (let rr=0; rr<8; rr++) for (let cc=0; cc<8; cc++) {
+    const p = board[rr][cc];
+    if (p && colorOf(p) === byColor) {
+      if (rawMoves(board, rr, cc, null).some(([mr,mc]) => mr===r && mc===c)) return true;
+    }
+  }
+  return false;
+}
+
+function findKing(board, col) {
+  const king = col === 'w' ? 'K' : 'k';
+  for (let r=0; r<8; r++) for (let c=0; c<8; c++) if (board[r][c] === king) return [r,c];
+  return null;
+}
+
+function inCheck(board, col) {
+  const pos = findKing(board, col);
+  if (!pos) return false;
+  return isAttacked(board, pos[0], pos[1], col === 'w' ? 'b' : 'w');
+}
+
+function applyMove(board, fr, fc, tr, tc, enPassant, castling, promoChoice) {
+  const nb = board.map(row => [...row]);
+  const p  = nb[fr][fc];
+  const newCast = { ...castling };
+  let newEp = null;
+
+  if (p === 'P' && fr === 6 && tr === 4) newEp = [5, fc];
+  if (p === 'p' && fr === 1 && tr === 3) newEp = [2, fc];
+
+  if (p === 'K') { newCast.wK = false; newCast.wQ = false; }
+  if (p === 'k') { newCast.bK = false; newCast.bQ = false; }
+  if (fr===7 && fc===0) newCast.wQ = false;
+  if (fr===7 && fc===7) newCast.wK = false;
+  if (fr===0 && fc===0) newCast.bQ = false;
+  if (fr===0 && fc===7) newCast.bK = false;
+
+  if (p === 'K' && fc===4 && tc===6) { nb[7][5]=nb[7][7]; nb[7][7]=null; }
+  if (p === 'K' && fc===4 && tc===2) { nb[7][3]=nb[7][0]; nb[7][0]=null; }
+  if (p === 'k' && fc===4 && tc===6) { nb[0][5]=nb[0][7]; nb[0][7]=null; }
+  if (p === 'k' && fc===4 && tc===2) { nb[0][3]=nb[0][0]; nb[0][0]=null; }
+
+  if (enPassant && (p==='P'||p==='p') && tr===enPassant[0] && tc===enPassant[1]) {
+    nb[fr][tc] = null;
+  }
+
+  nb[tr][tc] = p;
+  nb[fr][fc] = null;
+
+  if (p === 'P' && tr === 0) nb[tr][tc] = promoChoice || 'Q';
+  if (p === 'p' && tr === 7) nb[tr][tc] = promoChoice || 'q';
+
+  return { nb, newEp, newCast };
+}
+
+function getLegalMoves(board, r, c, enPassant, castling) {
+  const p = board[r][c];
+  if (!p) return [];
+  const mine = colorOf(p);
+  const type = p.toLowerCase();
+  const moves = rawMoves(board, r, c, enPassant);
+  const legal = [];
+
+  if (type === 'k') {
+    const opp = mine === 'w' ? 'b' : 'w';
+    if (mine==='w' && castling.wK && !board[7][5] && !board[7][6] && !inCheck(board,'w') && !isAttacked(board,7,5,opp) && !isAttacked(board,7,6,opp)) legal.push([7,6]);
+    if (mine==='w' && castling.wQ && !board[7][3] && !board[7][2] && !board[7][1] && !inCheck(board,'w') && !isAttacked(board,7,3,opp) && !isAttacked(board,7,2,opp)) legal.push([7,2]);
+    if (mine==='b' && castling.bK && !board[0][5] && !board[0][6] && !inCheck(board,'b') && !isAttacked(board,0,5,'w') && !isAttacked(board,0,6,'w')) legal.push([0,6]);
+    if (mine==='b' && castling.bQ && !board[0][3] && !board[0][2] && !board[0][1] && !inCheck(board,'b') && !isAttacked(board,0,3,'w') && !isAttacked(board,0,2,'w')) legal.push([0,2]);
+  }
+
+  for (const [tr,tc] of moves) {
+    const { nb } = applyMove(board, r, c, tr, tc, enPassant, castling);
+    if (!inCheck(nb, mine)) legal.push([tr, tc]);
+  }
+
+  return legal;
+}
+
+function allLegalMoves(board, col, enPassant, castling) {
+  const moves = [];
+  for (let r=0; r<8; r++) for (let c=0; c<8; c++) {
+    if (board[r][c] && colorOf(board[r][c]) === col) {
+      for (const [tr,tc] of getLegalMoves(board, r, c, enPassant, castling)) {
+        moves.push([r, c, tr, tc]);
+      }
+    }
+  }
+  return moves;
+}
+
+// ────────────────────────────────────────
+// EVALUATION
+// ────────────────────────────────────────
+
+function evaluate(board) {
+  let score = 0;
+  for (let r=0; r<8; r++) for (let c=0; c<8; c++) {
+    const p = board[r][c];
+    if (!p) continue;
+    const type  = p.toLowerCase();
+    const val   = PIECE_VALUE[type];
+    const table = PIECE_TABLES[type];
+    const tval  = isWhite(p) ? table[r][c] : table[7-r][c];
+    score += isWhite(p) ? (val + tval) : -(val + tval);
+  }
+  return score;
+}
+
+// ────────────────────────────────────────
+// MOVE ORDERING
+//
+// Sort moves so captures & promotions are searched first.
+// This dramatically increases alpha-beta cutoffs.
+//
+// Priority (higher = searched first):
+//   1. Promotions          (+10000)
+//   2. Captures by MVV-LVA (+victim_value - attacker_value/100)
+//   3. Checks              (+500)   — detected cheaply via king proximity
+//   4. Center moves        (small bonus)
+//   5. Quiet moves         (0)
+// ────────────────────────────────────────
+
+function scoreMoveForOrdering(board, fr, fc, tr, tc, enPassant) {
+  let priority = 0;
+  const piece    = board[fr][fc];
+  const target   = board[tr][tc];
+  const type     = piece.toLowerCase();
+
+  // Promotion
+  if ((piece === 'P' && tr === 0) || (piece === 'p' && tr === 7)) {
+    priority += 10000;
+  }
+
+  // Capture (MVV-LVA: Most Valuable Victim - Least Valuable Attacker)
+  if (target) {
+    const victimVal   = PIECE_VALUE[target.toLowerCase()] || 0;
+    const attackerVal = PIECE_VALUE[type] || 0;
+    // Capturing a queen with a pawn = 900 - 1 = 899 (great)
+    // Capturing a pawn with a queen = 100 - 9 = 91 (less great, but still a capture)
+    priority += 5000 + victimVal - (attackerVal / 100);
+  }
+
+  // En passant capture
+  if (enPassant && (piece === 'P' || piece === 'p') &&
+      tr === enPassant[0] && tc === enPassant[1]) {
+    priority += 5100; // pawn capture value
+  }
+
+  // Center control bonus (subtle tiebreaker for quiet moves)
+  if (tr >= 2 && tr <= 5 && tc >= 2 && tc <= 5) {
+    priority += 10;
+    if (tr >= 3 && tr <= 4 && tc >= 3 && tc <= 4) {
+      priority += 10;
+    }
+  }
+
+  return priority;
+}
+
+function orderMoves(board, moves, enPassant) {
+  // Annotate each move with a sort score, then sort descending
+  const scored = moves.map(m => ({
+    m,
+    s: scoreMoveForOrdering(board, m[0], m[1], m[2], m[3], enPassant)
+  }));
+  scored.sort((a, b) => b.s - a.s);
+  return scored.map(x => x.m);
+}
+
+// ────────────────────────────────────────
+// MINIMAX  (with Move Ordering)
+// ────────────────────────────────────────
 
 function minimax(board, depth, alpha, beta, maximizing, enPassant, castling) {
   const col = maximizing ? 'w' : 'b';
   if (depth === 0) return evaluate(board);
 
-  const moves = allLegalMoves(board, col, enPassant, castling);
+  let moves = allLegalMoves(board, col, enPassant, castling);
   if (moves.length === 0) {
     if (inCheck(board, col)) return maximizing ? -99999 : 99999;
     return 0;
   }
+
+  // ★ Move Ordering: sort captures/promotions first for better cutoffs
+  moves = orderMoves(board, moves, enPassant);
 
   if (maximizing) {
     let best = -Infinity;
@@ -343,6 +677,53 @@ function minimax(board, depth, alpha, beta, maximizing, enPassant, castling) {
     }
     return best;
   }
+}
+
+// ────────────────────────────────────────
+// WORKER MESSAGE HANDLER
+// ────────────────────────────────────────
+
+self.onmessage = function(e) {
+  const { board, playerColor, depth, enPassant, castling } = e.data;
+
+  const aiCol = playerColor === 'w' ? 'b' : 'w';
+  const moves = allLegalMoves(board, aiCol, enPassant, castling);
+
+  if (!moves.length) {
+    self.postMessage({ bestMove: null, score: 0 });
+    return;
+  }
+
+  // Order root moves too
+  const orderedMoves = orderMoves(board, moves, enPassant);
+
+  let bestScore = -Infinity;
+  let bestMove  = null;
+
+  for (const [fr,fc,tr,tc] of orderedMoves) {
+    const { nb, newEp, newCast } = applyMove(board, fr, fc, tr, tc, enPassant, castling);
+    const score = aiCol === 'b'
+      ? -minimax(nb, depth-1, -Infinity, Infinity, true, newEp, newCast)
+      :  minimax(nb, depth-1, -Infinity, Infinity, false, newEp, newCast);
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestMove  = { from: [fr, fc], to: [tr, tc] };
+    }
+  }
+
+  self.postMessage({ bestMove, score: bestScore });
+};
+`;
+
+let aiWorker = null;
+function getAIWorker() {
+  if (!aiWorker) {
+    const blob = new Blob([workerCode], { type: 'application/javascript' });
+    const url = URL.createObjectURL(blob);
+    aiWorker = new Worker(url);
+  }
+  return aiWorker;
 }
 
 // ============================================================
@@ -419,7 +800,7 @@ function toNotation(board, fr, fc, tr, tc, captured, isCheckAfter, isMate) {
 // EVAL BAR UPDATE
 // ============================================================
 
-function updateEvalBar(board, col) {
+function updateEvalBar(board) {
   const raw = evaluate(board);
   const clamped = Math.max(-900, Math.min(900, raw));
   const whitePct = 50 + (clamped / 900) * 45;
@@ -457,7 +838,7 @@ function updateHistory() {
 }
 
 // ============================================================
-// RENDER BOARD
+// RENDER BOARD  (+ Drag & Drop + FLIP Animation)
 // ============================================================
 
 function renderBoard() {
@@ -466,14 +847,14 @@ function renderBoard() {
 
   el.innerHTML = '';
 
-  const flipped = state.flipped;
-  const kingPos = findKing(state.board, state.turn);
-  const checked = inCheck(state.board, state.turn);
+  const flipped  = state.flipped;
+  const kingPos  = findKing(state.board, state.turn);
+  const checked  = inCheck(state.board, state.turn);
 
   const rows = flipped ? [0,1,2,3,4,5,6,7] : [7,6,5,4,3,2,1,0];
   const cols = flipped ? [7,6,5,4,3,2,1,0] : [0,1,2,3,4,5,6,7];
 
-  // rank labels
+  // Rank labels
   const rankEl = document.getElementById('rankLabels');
   if (rankEl) {
     rankEl.innerHTML = '';
@@ -485,7 +866,7 @@ function renderBoard() {
     }
   }
 
-  // file labels
+  // File labels
   const fileEl = document.getElementById('fileLabels');
   if (fileEl) {
     fileEl.innerHTML = '';
@@ -497,6 +878,7 @@ function renderBoard() {
     }
   }
 
+  // Build squares
   for (const r of rows) {
     for (const c of cols) {
       const sq = document.createElement('div');
@@ -505,20 +887,21 @@ function renderBoard() {
       sq.dataset.r = r;
       sq.dataset.c = c;
 
-      const isSelected  = state.selected && state.selected[0] === r && state.selected[1] === c;
-      const isLastFrom   = state.lastMove && state.lastMove[0][0] === r && state.lastMove[0][1] === c;
-      const isLastTo     = state.lastMove && state.lastMove[1][0] === r && state.lastMove[1][1] === c;
-      const isHint       = state.legalMoves.some(([mr,mc]) => mr === r && mc === c);
-      const isCheck      = checked && kingPos && kingPos[0] === r && kingPos[1] === c;
+      const isSelected = state.selected && state.selected[0] === r && state.selected[1] === c;
+      const isLastFrom = state.lastMove && state.lastMove[0][0] === r && state.lastMove[0][1] === c;
+      const isLastTo   = state.lastMove && state.lastMove[1][0] === r && state.lastMove[1][1] === c;
+      const isHint     = state.legalMoves.some(([mr,mc]) => mr === r && mc === c);
+      const isCheck    = checked && kingPos && kingPos[0] === r && kingPos[1] === c;
 
-      if (isSelected)           sq.classList.add('selected');
+      if (isSelected)                sq.classList.add('selected');
       else if (isLastFrom || isLastTo) sq.classList.add('last-move');
-      if (isCheck)              sq.classList.add('in-check');
+      if (isCheck)                   sq.classList.add('in-check');
       if (isHint) {
         sq.classList.add('hint');
         if (state.board[r][c]) sq.classList.add('occupied');
       }
 
+      // Piece element
       const p = state.board[r][c];
       if (p) {
         const span = document.createElement('span');
@@ -527,13 +910,156 @@ function renderBoard() {
         sq.appendChild(span);
       }
 
+      // ── Click to move ──
       sq.addEventListener('click', () => onSquareClick(r, c));
+
+      // ── Drag & Drop ──
+      // Pieces are NOT draggable while AI is thinking
+      const canDrag = p &&
+        colorOf(p) === state.playerColor &&
+        state.turn === state.playerColor &&
+        !state.gameOver &&
+        !state.aiThinking &&
+        !state.pendingPromo;
+
+      if (canDrag) {
+        sq.draggable = true;
+
+        sq.addEventListener('dragstart', (e) => {
+          if (state.gameOver || state.aiThinking || state.pendingPromo ||
+              state.turn !== state.playerColor) {
+            e.preventDefault();
+            return;
+          }
+
+          state.dragSource = [r, c];
+          state.selected   = [r, c];
+          state.legalMoves = getLegalMoves(state.board, r, c, state.enPassant, state.castling);
+
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', `${r},${c}`);
+
+          // Custom ghost
+          const ghost = sq.cloneNode(true);
+          ghost.style.cssText = `
+            position: absolute; top: -1000px; left: -1000px;
+            width: ${sq.offsetWidth}px; height: ${sq.offsetHeight}px;
+            opacity: 0.85; pointer-events: none;
+          `;
+          document.body.appendChild(ghost);
+          e.dataTransfer.setDragImage(ghost, ghost.offsetWidth / 2, ghost.offsetHeight / 2);
+          setTimeout(() => ghost.remove(), 0);
+
+          // Show hints & fade source
+          setTimeout(() => {
+            sq.classList.add('dragging');
+            el.querySelectorAll('.sq').forEach(s => {
+              const sr = parseInt(s.dataset.r), sc = parseInt(s.dataset.c);
+              if (state.legalMoves.some(([mr,mc]) => mr === sr && mc === sc)) {
+                s.classList.add('hint');
+                if (state.board[sr][sc]) s.classList.add('occupied');
+              }
+            });
+          }, 0);
+
+          playSound('select');
+        });
+
+        sq.addEventListener('dragend', () => {
+          if (state.dragSource) {
+            state.dragSource = null;
+            state.selected   = null;
+            state.legalMoves = [];
+            renderBoard();
+          }
+        });
+      }
+
+      // Drag-over
+      sq.addEventListener('dragover', (e) => {
+        if (!state.dragSource) return;
+        const isLegal = state.legalMoves.some(([mr,mc]) => mr === r && mc === c);
+        if (isLegal || (state.dragSource[0] === r && state.dragSource[1] === c)) {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'move';
+        }
+        if (isLegal) sq.classList.add('drag-over');
+      });
+
+      sq.addEventListener('dragleave', () => {
+        sq.classList.remove('drag-over');
+      });
+
+      sq.addEventListener('drop', (e) => {
+        e.preventDefault();
+        sq.classList.remove('drag-over');
+        if (!state.dragSource) return;
+
+        const [sr, sc] = state.dragSource;
+        const isLegal  = state.legalMoves.some(([mr,mc]) => mr === r && mc === c);
+        state.dragSource = null;
+
+        if (!isLegal) {
+          state.selected   = null;
+          state.legalMoves = [];
+          renderBoard();
+          return;
+        }
+
+        const piece  = state.board[sr][sc];
+        const isPromo = (piece === 'P' && r === 0) || (piece === 'p' && r === 7);
+        state.selected   = null;
+        state.legalMoves = [];
+
+        if (isPromo && state.playerColor === colorOf(piece)) {
+          state.pendingPromo = { fr:sr, fc:sc, tr:r, tc:c };
+          renderBoard();
+          showPromoDialog(isWhite(piece), (choice) => {
+            const { fr, fc, tr, tc } = state.pendingPromo;
+            state.pendingPromo = null;
+            commitMove(fr, fc, tr, tc, choice);
+          });
+          return;
+        }
+
+        commitMove(sr, sc, r, c, null);
+      });
+
       el.appendChild(sq);
     }
   }
 
-  updateEvalBar(state.board, state.turn);
+  updateEvalBar(state.board);
   renderPlayerStatus();
+
+  // ── FLIP Animation ──
+  if (pendingAnimation) {
+    const anim = pendingAnimation;
+    pendingAnimation = null;
+
+    requestAnimationFrame(() => {
+      const toSq  = el.querySelector(`[data-r="${anim.tr}"][data-c="${anim.tc}"]`);
+      const piece = toSq?.querySelector('.piece');
+      if (!piece) return;
+      const { dx, dy } = anim;
+      if (Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
+
+      piece.style.transition = 'none';
+      piece.style.transform  = `translate(${dx}px, ${dy}px)`;
+      piece.style.zIndex     = '50';
+      piece.style.position   = 'relative';
+
+      requestAnimationFrame(() => {
+        piece.style.transition = 'transform 0.22s cubic-bezier(0.25, 0.46, 0.45, 0.94)';
+        piece.style.transform  = 'translate(0, 0)';
+
+        piece.addEventListener('transitionend', () => {
+          piece.style.cssText = '';
+          piece.classList.add('piece-impact');
+        }, { once: true });
+      });
+    });
+  }
 }
 
 function renderPlayerStatus() {
@@ -559,6 +1085,10 @@ function renderCaptured() {
   if (wEl) wEl.textContent = state.capturedB.map(p => PIECE_UNICODE[p]).join('');
 }
 
+// ============================================================
+// CHECK NOTIFICATION (inline banner)
+// ============================================================
+
 function showMessage(msg) {
   const el = document.getElementById('gameMessage');
   if (!el) return;
@@ -569,6 +1099,36 @@ function showMessage(msg) {
 function hideMessage() {
   const el = document.getElementById('gameMessage');
   if (el) el.classList.add('hidden');
+}
+
+// ============================================================
+// VICTORY MODAL
+// ============================================================
+
+function showVictoryModal(title, sub, movesPlayed) {
+  const modal  = document.getElementById('victoryModal');
+  const titleEl = document.getElementById('victoryTitle');
+  const subEl   = document.getElementById('victorySub');
+  const statsEl = document.getElementById('victoryStats');
+  const iconEl  = document.getElementById('victoryIcon');
+  if (!modal) return;
+
+  const isWin  = sub.includes('You');
+  const isDraw = sub.includes('Draw');
+  iconEl.textContent  = isDraw ? '🤝' : isWin ? '🏆' : '🤖';
+  titleEl.textContent = title;
+  subEl.textContent   = sub;
+
+  // Show difficulty in stats
+  const diffLabel = document.getElementById('diffSelect')?.selectedOptions[0]?.textContent || '';
+  statsEl.innerHTML = `Moves played: <span>${movesPlayed}</span> · Difficulty: <span>${diffLabel}</span>`;
+
+  modal.classList.remove('hidden');
+}
+
+function hideVictoryModal() {
+  const modal = document.getElementById('victoryModal');
+  if (modal) modal.classList.add('hidden');
 }
 
 // ============================================================
@@ -596,7 +1156,7 @@ function showPromoDialog(isWhitePiece, callback) {
     const btn = document.createElement('div');
     btn.className = 'promo-piece ' + (isWhitePiece ? 'white-piece' : 'black-piece');
     btn.textContent = PIECE_UNICODE[piece];
-    btn.style.cssText = 'color:' + (isWhitePiece ? '#fff' : '#1a1714');
+    btn.style.cssText = 'color:' + (isWhitePiece ? 'var(--piece-white)' : 'var(--piece-black)');
     btn.addEventListener('click', () => {
       overlay.remove();
       callback(piece);
@@ -610,7 +1170,7 @@ function showPromoDialog(isWhitePiece, callback) {
 }
 
 // ============================================================
-// PLAYER MOVE
+// PLAYER MOVE (click-to-move)
 // ============================================================
 
 function onSquareClick(r, c) {
@@ -624,12 +1184,12 @@ function onSquareClick(r, c) {
     const isLegal = state.legalMoves.some(([mr,mc]) => mr === r && mc === c);
 
     if (isLegal) {
-      const piece = state.board[sr][sc];
+      const piece   = state.board[sr][sc];
       const isPromo = (piece === 'P' && r === 0) || (piece === 'p' && r === 7);
 
       if (isPromo && state.playerColor === colorOf(piece)) {
         state.pendingPromo = { fr:sr, fc:sc, tr:r, tc:c };
-        state.selected = null;
+        state.selected   = null;
         state.legalMoves = [];
         renderBoard();
         showPromoDialog(isWhite(piece), (choice) => {
@@ -640,7 +1200,7 @@ function onSquareClick(r, c) {
         return;
       }
 
-      state.selected = null;
+      state.selected   = null;
       state.legalMoves = [];
       commitMove(sr, sc, r, c, null);
       return;
@@ -648,47 +1208,66 @@ function onSquareClick(r, c) {
   }
 
   if (p && colorOf(p) === state.playerColor) {
-    state.selected = [r, c];
+    state.selected   = [r, c];
     state.legalMoves = getLegalMoves(state.board, r, c, state.enPassant, state.castling);
     playSound('select');
   } else {
-    state.selected = null;
+    state.selected   = null;
     state.legalMoves = [];
   }
 
   renderBoard();
 }
 
+// ============================================================
+// COMMIT MOVE  (with FLIP animation setup)
+// ============================================================
+
 function commitMove(fr, fc, tr, tc, promoChoice) {
+  // ── FLIP: capture positions BEFORE DOM changes ──
+  const el = document.getElementById('chessBoard');
+  const fromEl = el?.querySelector(`[data-r="${fr}"][data-c="${fc}"]`);
+  const toEl   = el?.querySelector(`[data-r="${tr}"][data-c="${tc}"]`);
+  if (fromEl && toEl) {
+    const fR = fromEl.getBoundingClientRect();
+    const tR = toEl.getBoundingClientRect();
+    pendingAnimation = { tr, tc, dx: fR.left - tR.left, dy: fR.top - tR.top };
+  }
+
+  // ── Detect captured piece ──
   const captured = state.board[tr][tc];
   const movingPiece = state.board[fr][fc];
 
-  // en passant capture
   let epCapture = null;
-  if ((movingPiece==='P'||movingPiece==='p') && state.enPassant && tr===state.enPassant[0] && tc===state.enPassant[1]) {
+  if ((movingPiece==='P'||movingPiece==='p') && state.enPassant &&
+      tr===state.enPassant[0] && tc===state.enPassant[1]) {
     epCapture = state.board[fr][tc];
   }
 
-  // snapshot for undo
+  // ── Snapshot for undo ──
   state.history.push({
-    board:      state.board.map(row => [...row]),
-    castling:   { ...state.castling },
-    enPassant:  state.enPassant,
-    lastMove:   state.lastMove,
-    capturedW:  [...state.capturedW],
-    capturedB:  [...state.capturedB],
-    moveLog:    JSON.parse(JSON.stringify(state.moveLog)),
-    turn:       state.turn
+    board:     state.board.map(row => [...row]),
+    castling:  { ...state.castling },
+    enPassant: state.enPassant,
+    lastMove:  state.lastMove,
+    capturedW: [...state.capturedW],
+    capturedB: [...state.capturedB],
+    moveLog:   JSON.parse(JSON.stringify(state.moveLog)),
+    turn:      state.turn
   });
 
-  const { nb, newEp, newCast } = applyMove(state.board, fr, fc, tr, tc, state.enPassant, state.castling, promoChoice);
-  state.board    = nb;
+  // ── Apply move ──
+  const { nb, newEp, newCast } = applyMove(
+    state.board, fr, fc, tr, tc, state.enPassant, state.castling, promoChoice
+  );
+  state.board     = nb;
   state.enPassant = newEp;
   state.castling  = newCast;
   state.lastMove  = [[fr,fc],[tr,tc]];
   state.selected  = null;
   state.legalMoves = [];
 
+  // ── Captured pieces & sound ──
   const actualCaptured = captured || epCapture;
   if (actualCaptured) {
     if (state.turn === 'w') state.capturedB.push(actualCaptured);
@@ -698,12 +1277,15 @@ function commitMove(fr, fc, tr, tc, promoChoice) {
     playSound('move');
   }
 
-  // notation
+  // ── Notation ──
   const oppColor = state.turn === 'w' ? 'b' : 'w';
   const oppMoves = allLegalMoves(state.board, oppColor, newEp, newCast);
   const isCheckNow = inCheck(state.board, oppColor);
   const isMate = isCheckNow && oppMoves.length === 0;
-  const notation = toNotation(state.history[state.history.length-1].board, fr, fc, tr, tc, !!actualCaptured, isCheckNow, isMate);
+  const notation = toNotation(
+    state.history[state.history.length-1].board,
+    fr, fc, tr, tc, !!actualCaptured, isCheckNow, isMate
+  );
 
   if (state.turn === 'w') {
     state.moveLog.push({ num: state.moveLog.length + 1, white: notation, black: '' });
@@ -719,22 +1301,33 @@ function commitMove(fr, fc, tr, tc, promoChoice) {
   const nextTurn = oppColor;
   state.turn = nextTurn;
 
+  // ── Game over? ──
   if (oppMoves.length === 0) {
     state.gameOver = true;
-    if (isCheckNow) {
-      const winner = state.turn === 'w' ? 'White wins!' : 'Black wins!';
-      showMessage('Checkmate! ' + winner);
-    } else {
-      showMessage('Stalemate! Draw.');
-    }
     playSound('end');
     renderBoard();
+
+    const totalMoves = state.moveLog.reduce((n, e) => n + (e.white ? 1 : 0) + (e.black ? 1 : 0), 0);
+
+    setTimeout(() => {
+      if (isCheckNow) {
+        const playerWins = state.turn !== state.playerColor;
+        showVictoryModal(
+          'Checkmate!',
+          playerWins ? 'You Win! 🏆' : 'AI Wins! 🤖',
+          totalMoves
+        );
+      } else {
+        showVictoryModal('Stalemate', "It's a Draw! 🤝", totalMoves);
+      }
+    }, 400);
+
     return;
   }
 
+  // ── Check notification ──
   if (isCheckNow) {
-    const checkMsg = oppColor === state.playerColor ? 'Check!' : 'Check!';
-    showMessage(checkMsg);
+    showMessage('Check! ♚');
     setTimeout(hideMessage, 1800);
   } else {
     hideMessage();
@@ -748,63 +1341,75 @@ function commitMove(fr, fc, tr, tc, promoChoice) {
 }
 
 // ============================================================
-// AI
+// AI — Web Worker  (Phase 2: fully async, non-blocking)
 // ============================================================
 
 function triggerAI() {
   if (state.gameOver) return;
+
   state.aiThinking = true;
   renderPlayerStatus();
+  renderBoard(); // re-render so drag is disabled & thinking dots show
 
   const depth = parseInt(document.getElementById('diffSelect').value, 10);
+  const worker = getAIWorker();
 
-  // Generate a random delay between 1000ms (1s) and 2500ms (2.5s)
-  const thinkTime = Math.floor(Math.random() * 1000) + 1000;
+  // Serialize pure-data state to pass to worker (no DOM, no functions)
+  const payload = {
+    board:       state.board.map(row => [...row]),  // deep clone
+    playerColor: state.playerColor,
+    depth:       depth,
+    enPassant:   state.enPassant ? [...state.enPassant] : null,
+    castling:    { ...state.castling }
+  };
 
-  setTimeout(() => {
-    const aiCol = state.playerColor === 'w' ? 'b' : 'w';
-    const moves = allLegalMoves(state.board, aiCol, state.enPassant, state.castling);
-
-    if (!moves.length) {
-      state.aiThinking = false;
-      renderPlayerStatus();
-      return;
-    }
-
-    let bestScore = -Infinity;
-    let bestMove  = null;
-
-    for (const [fr,fc,tr,tc] of moves) {
-      const { nb, newEp, newCast } = applyMove(state.board, fr, fc, tr, tc, state.enPassant, state.castling);
-      const score = aiCol === 'b'
-        ? -minimax(nb, depth-1, -Infinity, Infinity, true, newEp, newCast)
-        :  minimax(nb, depth-1, -Infinity, Infinity, false, newEp, newCast);
-      if (score > bestScore) { bestScore = score; bestMove = [fr,fc,tr,tc]; }
-    }
-
+  // Set up one-shot listener for this computation
+  worker.onmessage = function(e) {
+    const { bestMove } = e.data;
     state.aiThinking = false;
-    if (bestMove) commitMove(...bestMove, null);
-    
-  }, thinkTime); 
+
+    if (bestMove && !state.gameOver) {
+      const { from, to } = bestMove;
+      commitMove(from[0], from[1], to[0], to[1], null);
+    } else {
+      renderPlayerStatus();
+    }
+  };
+
+  worker.onerror = function(err) {
+    console.error('AI Worker error:', err);
+    state.aiThinking = false;
+    renderPlayerStatus();
+  };
+
+  // Fire off the computation — main thread stays fully responsive
+  worker.postMessage(payload);
 }
+
 // ============================================================
 // UNDO
 // ============================================================
 
 function undoMove() {
+  // Don't undo while AI is thinking — could desync worker
+  if (state.aiThinking) return;
   if (state.history.length === 0) return;
-  // Undo two half-moves (player + AI) if AI already moved, else one
+  hideVictoryModal();
+  hideMessage();
+
   const steps = state.history.length >= 2 && state.turn === state.playerColor ? 2 : 1;
   for (let i = 0; i < steps && state.history.length > 0; i++) {
     const snap = state.history.pop();
     Object.assign(state, snap);
   }
-  state.selected   = null;
-  state.legalMoves = [];
-  state.gameOver   = false;
-  state.aiThinking = false;
+  state.selected    = null;
+  state.legalMoves  = [];
+  state.gameOver    = false;
+  state.aiThinking  = false;
   state.pendingPromo = null;
-  hideMessage();
+  state.dragSource   = null;
+  pendingAnimation   = null;
+
   renderBoard();
   renderCaptured();
   updateHistory();
@@ -815,11 +1420,20 @@ function undoMove() {
 // ============================================================
 
 function newGame() {
+  // Terminate existing worker if AI was mid-think
+  if (aiWorker) {
+    aiWorker.terminate();
+    aiWorker = null;
+  }
+
   const playerColor = document.getElementById('colorSelect').value;
+  hideVictoryModal();
+  hideMessage();
+
   state = freshState();
   state.playerColor = playerColor;
-  state.flipped = playerColor === 'b';
-  hideMessage();
+  state.flipped     = playerColor === 'b';
+
   renderBoard();
   renderCaptured();
   updateHistory();
@@ -836,7 +1450,7 @@ function newGame() {
 function initTheme() {
   const saved = localStorage.getItem('naty-chess-theme');
   const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-  const theme = saved || (prefersDark ? 'dark' : 'light');
+  const theme = saved || (prefersDark ? 'dark' : 'dark');
   document.documentElement.dataset.theme = theme;
   updateThemeIcon(theme);
 }
@@ -868,6 +1482,9 @@ document.addEventListener('DOMContentLoaded', () => {
     state.flipped = !state.flipped;
     renderBoard();
   });
+
+  // Victory modal "Play Again" button
+  document.getElementById('victoryNewGame').addEventListener('click', newGame);
 
   newGame();
 });
