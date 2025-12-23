@@ -1,0 +1,21 @@
+name: CI Verification
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Validate Core Files
+      run: |
+        test -f index.html
+        test -f index.js
+        test -f styles.css
+        echo "Chess-Game files validation successful."
