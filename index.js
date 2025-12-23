@@ -107,7 +107,14 @@ function freshState() {
     playerColor: 'w',
     aiThinking: false,
     pendingPromo: null,   // {fr,fc,tr,tc} waiting for user choice
-    dragSource: null      // [r, c] of piece being dragged
+    dragSource: null,     // [r, c] of piece being dragged
+    // ── Chess Clocks ──
+    clockPlayer: 0,       // seconds remaining (0 = unlimited)
+    clockAI:     0,
+    clockInterval: null,  // setInterval handle
+    // ── Draw Rules ──
+    halfMoveClock: 0,         // 50-move rule counter (resets on pawn/capture)
+    positionHistory: []       // serialized board strings for threefold repetition
   };
 }
 
@@ -800,6 +807,118 @@ function toNotation(board, fr, fc, tr, tc, captured, isCheckAfter, isMate) {
 // EVAL BAR UPDATE
 // ============================================================
 
+// ============================================================
+// CLOCK SYSTEM
+// ============================================================
+
+function formatTime(seconds) {
+  if (seconds <= 0) return '00:00';
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+}
+
+function updateClockUI() {
+  const timeControl = parseInt(document.getElementById('timeControl')?.value || '0', 10);
+  const unlimited   = timeControl === 0;
+
+  // Inline status panel clocks
+  const inlinePlayer = document.getElementById('clockPlayer');
+  const inlineAI     = document.getElementById('clockAI');
+  // Big sidebar clocks
+  const bigPlayer    = document.getElementById('clockBigPlayer');
+  const bigAI        = document.getElementById('clockBigAI');
+  const rowPlayer    = document.getElementById('clockRowPlayer');
+  const rowAI        = document.getElementById('clockRowAI');
+
+  if (unlimited) {
+    [inlinePlayer, inlineAI, bigPlayer, bigAI].forEach(el => {
+      if (el) { el.textContent = '--:--'; el.className = el.className.replace(/clock-low|clock-hidden/g, '').trim() + ' clock-hidden'; }
+    });
+    return;
+  }
+
+  const pSec = state.clockPlayer;
+  const aSec = state.clockAI;
+  const pStr = formatTime(pSec);
+  const aStr = formatTime(aSec);
+  const pLow = pSec > 0 && pSec < 30;
+  const aLow = aSec > 0 && aSec < 30;
+
+  function applyClockClasses(el, str, low, active) {
+    if (!el) return;
+    el.textContent = str;
+    el.classList.remove('clock-low', 'clock-hidden', 'clock-active');
+    if (low) el.classList.add('clock-low');
+  }
+
+  applyClockClasses(inlinePlayer, pStr, pLow);
+  applyClockClasses(inlineAI,     aStr, aLow);
+  applyClockClasses(bigPlayer,    pStr, pLow);
+  applyClockClasses(bigAI,        aStr, aLow);
+
+  // Highlight active row
+  if (rowPlayer) rowPlayer.classList.toggle('clock-active', state.turn === state.playerColor && !state.gameOver);
+  if (rowAI)     rowAI.classList.toggle('clock-active',     state.turn !== state.playerColor && !state.gameOver);
+}
+
+function stopClock() {
+  if (state.clockInterval) {
+    clearInterval(state.clockInterval);
+    state.clockInterval = null;
+  }
+}
+
+function startClock() {
+  stopClock();
+  const timeControl = parseInt(document.getElementById('timeControl')?.value || '0', 10);
+  if (timeControl === 0 || state.gameOver) return;
+
+  state.clockInterval = setInterval(() => {
+    if (state.gameOver) { stopClock(); return; }
+
+    if (state.turn === state.playerColor) {
+      state.clockPlayer = Math.max(0, state.clockPlayer - 1);
+      if (state.clockPlayer === 0) {
+        stopClock();
+        state.gameOver = true;
+        const totalMoves = state.moveLog.reduce((n, e) => n + (e.white ? 1 : 0) + (e.black ? 1 : 0), 0);
+        playSound('end');
+        renderBoard();
+        setTimeout(() => showVictoryModal("Time's up!", 'AI Wins! ⏱️', totalMoves), 300);
+        return;
+      }
+    } else {
+      state.clockAI = Math.max(0, state.clockAI - 1);
+      if (state.clockAI === 0) {
+        stopClock();
+        state.gameOver = true;
+        const totalMoves = state.moveLog.reduce((n, e) => n + (e.white ? 1 : 0) + (e.black ? 1 : 0), 0);
+        playSound('end');
+        renderBoard();
+        setTimeout(() => showVictoryModal("Time's up!", 'You Win! ⏱️', totalMoves), 300);
+        return;
+      }
+    }
+
+    updateClockUI();
+  }, 1000);
+}
+
+// ============================================================
+// DRAW RULES — HELPERS
+// ============================================================
+
+// Serialize board + turn + castling rights into a compact string for
+// threefold repetition detection (en passant rights included per FIDE)
+function serializePosition() {
+  const b = state.board.map(row => row.map(p => p || '.').join('')).join('|');
+  const c = state.castling;
+  const ep = state.enPassant ? state.enPassant.join(',') : '-';
+  return `${b};${state.turn};${c.wK?1:0}${c.wQ?1:0}${c.bK?1:0}${c.bQ?1:0};${ep}`;
+}
+
+
 function updateEvalBar(board) {
   const raw = evaluate(board);
   const clamped = Math.max(-900, Math.min(900, raw));
@@ -1244,16 +1363,20 @@ function commitMove(fr, fc, tr, tc, promoChoice) {
     epCapture = state.board[fr][tc];
   }
 
-  // ── Snapshot for undo ──
+  // ── Snapshot for undo (include draw-rule state) ──
   state.history.push({
-    board:     state.board.map(row => [...row]),
-    castling:  { ...state.castling },
-    enPassant: state.enPassant,
-    lastMove:  state.lastMove,
-    capturedW: [...state.capturedW],
-    capturedB: [...state.capturedB],
-    moveLog:   JSON.parse(JSON.stringify(state.moveLog)),
-    turn:      state.turn
+    board:           state.board.map(row => [...row]),
+    castling:        { ...state.castling },
+    enPassant:       state.enPassant,
+    lastMove:        state.lastMove,
+    capturedW:       [...state.capturedW],
+    capturedB:       [...state.capturedB],
+    moveLog:         JSON.parse(JSON.stringify(state.moveLog)),
+    turn:            state.turn,
+    halfMoveClock:   state.halfMoveClock,
+    positionHistory: [...state.positionHistory],
+    clockPlayer:     state.clockPlayer,
+    clockAI:         state.clockAI
   });
 
   // ── Apply move ──
@@ -1276,6 +1399,19 @@ function commitMove(fr, fc, tr, tc, promoChoice) {
   } else {
     playSound('move');
   }
+
+  // ── 50-Move Rule: increment or reset halfMoveClock ──
+  const isPawnMove = movingPiece === 'P' || movingPiece === 'p';
+  if (isPawnMove || actualCaptured) {
+    state.halfMoveClock = 0;
+  } else {
+    state.halfMoveClock++;
+  }
+
+  // ── Threefold Repetition: record serialized position ──
+  const posKey = serializePosition();
+  state.positionHistory.push(posKey);
+  const posCount = state.positionHistory.filter(p => p === posKey).length;
 
   // ── Notation ──
   const oppColor = state.turn === 'w' ? 'b' : 'w';
@@ -1301,9 +1437,14 @@ function commitMove(fr, fc, tr, tc, promoChoice) {
   const nextTurn = oppColor;
   state.turn = nextTurn;
 
-  // ── Game over? ──
+  // ── Switch active clock ──
+  stopClock();
+  updateClockUI();
+
+  // ── Game over: checkmate / stalemate ──
   if (oppMoves.length === 0) {
     state.gameOver = true;
+    stopClock();
     playSound('end');
     renderBoard();
 
@@ -1325,6 +1466,28 @@ function commitMove(fr, fc, tr, tc, promoChoice) {
     return;
   }
 
+  // ── Draw by 50-Move Rule (halfMoveClock reaches 100 half-moves = 50 full moves) ──
+  if (state.halfMoveClock >= 100) {
+    state.gameOver = true;
+    stopClock();
+    playSound('end');
+    renderBoard();
+    const totalMoves = state.moveLog.reduce((n, e) => n + (e.white ? 1 : 0) + (e.black ? 1 : 0), 0);
+    setTimeout(() => showVictoryModal('Draw', 'Draw by 50-Move Rule 📜', totalMoves), 400);
+    return;
+  }
+
+  // ── Draw by Threefold Repetition ──
+  if (posCount >= 3) {
+    state.gameOver = true;
+    stopClock();
+    playSound('end');
+    renderBoard();
+    const totalMoves = state.moveLog.reduce((n, e) => n + (e.white ? 1 : 0) + (e.black ? 1 : 0), 0);
+    setTimeout(() => showVictoryModal('Draw', 'Draw by Threefold Repetition 🔄', totalMoves), 400);
+    return;
+  }
+
   // ── Check notification ──
   if (isCheckNow) {
     showMessage('Check! ♚');
@@ -1337,8 +1500,11 @@ function commitMove(fr, fc, tr, tc, promoChoice) {
 
   if (state.turn !== state.playerColor) {
     triggerAI();
+  } else {
+    startClock();
   }
 }
+
 
 // ============================================================
 // AI — Web Worker  (Phase 2: fully async, non-blocking)
@@ -1350,6 +1516,9 @@ function triggerAI() {
   state.aiThinking = true;
   renderPlayerStatus();
   renderBoard(); // re-render so drag is disabled & thinking dots show
+
+  // ── Start AI clock while it computes ──
+  startClock();
 
   const depth = parseInt(document.getElementById('diffSelect').value, 10);
   const worker = getAIWorker();
@@ -1379,6 +1548,7 @@ function triggerAI() {
   worker.onerror = function(err) {
     console.error('AI Worker error:', err);
     state.aiThinking = false;
+    stopClock();
     renderPlayerStatus();
   };
 
@@ -1394,6 +1564,7 @@ function undoMove() {
   // Don't undo while AI is thinking — could desync worker
   if (state.aiThinking) return;
   if (state.history.length === 0) return;
+  stopClock();
   hideVictoryModal();
   hideMessage();
 
@@ -1409,10 +1580,15 @@ function undoMove() {
   state.pendingPromo = null;
   state.dragSource   = null;
   pendingAnimation   = null;
+  state.clockInterval = null; // interval was cleared by stopClock()
 
+  updateClockUI();
   renderBoard();
   renderCaptured();
   updateHistory();
+
+  // Restart player clock if it's their turn
+  if (state.turn === state.playerColor) startClock();
 }
 
 // ============================================================
@@ -1420,6 +1596,9 @@ function undoMove() {
 // ============================================================
 
 function newGame() {
+  // Stop any running clock first
+  stopClock();
+
   // Terminate existing worker if AI was mid-think
   if (aiWorker) {
     aiWorker.terminate();
@@ -1427,6 +1606,7 @@ function newGame() {
   }
 
   const playerColor = document.getElementById('colorSelect').value;
+  const timeControl = parseInt(document.getElementById('timeControl')?.value || '0', 10);
   hideVictoryModal();
   hideMessage();
 
@@ -1434,12 +1614,20 @@ function newGame() {
   state.playerColor = playerColor;
   state.flipped     = playerColor === 'b';
 
+  // ── Initialize clocks from time control ──
+  state.clockPlayer = timeControl;
+  state.clockAI     = timeControl;
+
+  updateClockUI();
   renderBoard();
   renderCaptured();
   updateHistory();
 
   if (playerColor === 'b') {
     triggerAI();
+  } else {
+    // Player plays White — start their clock immediately
+    startClock();
   }
 }
 
