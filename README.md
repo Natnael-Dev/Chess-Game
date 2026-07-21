@@ -83,3 +83,12 @@ MIT — do whatever you want with it.
 ---
 
 *Naty Games*
+
+---
+
+## Features
+
+- Minimax AI
+- Drag and Drop
+- Dark Mode
+
