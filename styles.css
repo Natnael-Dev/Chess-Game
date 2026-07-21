@@ -276,6 +276,92 @@ body {
 @keyframes modalPop { from { opacity: 0; transform: scale(0.8) translateY(40px); } to { opacity: 1; transform: scale(1) translateY(0); } }
 @keyframes floatCrown { 0%, 100% { transform: translateY(0px) scale(1); } 50% { transform: translateY(-10px) scale(1.1); } }
 
+/* CLOCK DISPLAYS (inline in status panel) */
+.clock-display {
+  margin-left: auto;
+  font-family: 'Courier New', Courier, monospace;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--accent);
+  letter-spacing: 1px;
+  background: rgba(0,0,0,0.4);
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(0, 212, 170, 0.25);
+  min-width: 52px;
+  text-align: center;
+  transition: color 0.3s, box-shadow 0.3s, border-color 0.3s;
+}
+.clock-display.clock-low {
+  color: #ff3a3a !important;
+  border-color: rgba(255, 58, 58, 0.5);
+  box-shadow: 0 0 12px rgba(255, 58, 58, 0.6);
+  animation: clockPulse 1s infinite;
+}
+.clock-display.clock-hidden {
+  opacity: 0.3;
+  color: var(--text-faint);
+  border-color: transparent;
+}
+
+/* BIG CLOCK PANEL (right sidebar) */
+.panel-clocks { padding: 18px 24px; }
+.clocks-big {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+.clock-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 0;
+  transition: background 0.3s;
+  border-radius: 10px;
+}
+.clock-row.clock-active {
+  background: rgba(0, 212, 170, 0.08);
+  padding: 12px 8px;
+}
+.clock-label {
+  font-size: 12px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 2px;
+  font-weight: 600;
+}
+.clock-big {
+  font-family: 'Courier New', Courier, monospace;
+  font-size: 30px;
+  font-weight: 700;
+  color: var(--accent);
+  letter-spacing: 3px;
+  text-shadow: 0 0 15px rgba(0, 212, 170, 0.5);
+  min-width: 90px;
+  text-align: right;
+  transition: color 0.3s, text-shadow 0.3s;
+}
+.clock-big.clock-low {
+  color: #ff3a3a !important;
+  text-shadow: 0 0 20px rgba(255, 58, 58, 0.8) !important;
+  animation: clockPulse 1s infinite;
+}
+.clock-big.clock-hidden {
+  color: var(--text-faint);
+  text-shadow: none;
+  opacity: 0.4;
+}
+.clock-divider {
+  height: 1px;
+  background: var(--panel-border);
+  margin: 4px 0;
+}
+
+@keyframes clockPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
+}
+
 /* RESPONSIVE */
 @media (max-width: 1100px) {
   .layout { flex-direction: column; padding: 20px; gap: 30px; }
